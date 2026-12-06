@@ -110,6 +110,12 @@ static struct proc *
 allocproc(void)
 {
   struct proc *p;
+  uint xticks;
+
+  // Read ticks before acquiring p->lock to respect lock ordering (tickslock -> p->lock).
+  acquire(&tickslock);
+  xticks = ticks;
+  release(&tickslock);
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -124,6 +130,17 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  p->ctime = xticks;
+  p->etime = 0;
+  p->rtime = 0;
+  p->wtime = 0;
+  p->stime = 0;
+  p->priority = 60;
+  p->dynamic_priority = 60;
+  p->num_run = 0;
+  p->last_run_tick = 0;
+  p->estimated_runtime = 20;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +184,16 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->ctime = 0;
+  p->etime = 0;
+  p->rtime = 0;
+  p->wtime = 0;
+  p->stime = 0;
+  p->priority = 0;
+  p->dynamic_priority = 0;
+  p->num_run = 0;
+  p->last_run_tick = 0;
+  p->estimated_runtime = 0;
   p->state = UNUSED;
 }
 

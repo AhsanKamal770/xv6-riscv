@@ -89,6 +89,19 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  uint ctime;           // Creation time (in ticks)
+  uint etime;           // End time (in ticks)
+  uint rtime;           // Running time (in ticks)
+  uint wtime;           // Waiting/runnable time (in ticks)
+  uint stime;           // Sleeping time (in ticks)
+
+  int priority;         // Static priority
+  int dynamic_priority; // Dynamic priority
+
+  uint num_run;         // Number of times scheduled
+  uint last_run_tick;   // Last tick when process ran
+  uint estimated_runtime; // Estimated runtime
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

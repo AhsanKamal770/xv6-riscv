@@ -379,8 +379,14 @@ kexit(int status)
   // Parent might be sleeping in wait().
   wakeup(p->parent);
 
+  uint xticks;
+  acquire(&tickslock);
+  xticks = ticks;
+  release(&tickslock);
+
   acquire(&p->lock);
 
+  p->etime = xticks;
   p->xstate = status;
   p->state = ZOMBIE;
 
@@ -726,5 +732,29 @@ procdump(void)
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
+  }
+}
+
+void
+update_time(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    switch (p->state) {
+      case RUNNING:
+        p->rtime++;
+        break;
+      case RUNNABLE:
+        p->wtime++;
+        break;
+      case SLEEPING:
+        p->stime++;
+        break;
+      default:
+        break;
+    }
+    release(&p->lock);
   }
 }

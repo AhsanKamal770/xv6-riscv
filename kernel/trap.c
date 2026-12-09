@@ -171,6 +171,7 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
+    update_time();
   }
 
   // ask for the next timer interrupt. this also clears

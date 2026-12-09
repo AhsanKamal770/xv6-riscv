@@ -474,16 +474,33 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
+    struct proc *earliest = 0;
+    uint best_ctime = 0;
+    int best_pid = 0;
+
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
+        if (earliest == 0 ||
+            p->ctime < best_ctime ||
+            (p->ctime == best_ctime && p->pid < best_pid)) {
+          earliest = p;
+          best_ctime = p->ctime;
+          best_pid = p->pid;
+        }
+      }
+      release(&p->lock);
+    }
+
+    if (earliest != 0) {
+      acquire(&earliest->lock);
+      if (earliest->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+        earliest->state = RUNNING;
+        c->proc = earliest;
+        swtch(&c->context, &earliest->context);
 
         // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
@@ -491,11 +508,9 @@ scheduler(void)
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
-        found = 1;
       }
-      release(&p->lock);
-    }
-    if (found == 0) {
+      release(&earliest->lock);
+    } else {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }

@@ -101,6 +101,7 @@ struct proc {
   uint num_run;         // Number of times scheduled
   uint last_run_tick;   // Last tick when process ran
   uint estimated_runtime; // Estimated runtime
+  uint cur_burst;         // Ticks executed in current CPU burst
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

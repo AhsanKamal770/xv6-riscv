@@ -6,6 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 
+#if !defined(SCHED_FCFS) && !defined(SCHED_SJF) && !defined(SCHED_SRTF) && !defined(SCHED_PBS)
+#define SCHED_FCFS
+#endif
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -141,6 +145,7 @@ found:
   p->num_run = 0;
   p->last_run_tick = 0;
   p->estimated_runtime = 20;
+  p->cur_burst = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -194,6 +199,7 @@ freeproc(struct proc *p)
   p->num_run = 0;
   p->last_run_tick = 0;
   p->estimated_runtime = 0;
+  p->cur_burst = 0;
   p->state = UNUSED;
 }
 
@@ -451,10 +457,54 @@ kwait(uint64 addr)
   }
 }
 
+#ifdef SCHED_PBS
+// Compute dynamic priority for PBS using standard xv6 formula:
+//   niceness = (rtime + stime == 0) ? 5 : (10 * stime) / (rtime + stime)
+//   dynamic_priority = clamp(priority - niceness + 5, 0, 100)
+// Lower numerical value represents higher priority.
+// Caller must hold p->lock.
+static int
+calc_dynamic_priority(struct proc *p)
+{
+  int sp = p->priority;
+  if (sp < 0)
+    sp = 0;
+  if (sp > 100)
+    sp = 100;
+
+  int niceness = 5;
+  uint total_time = p->rtime + p->stime;
+  if (total_time > 0) {
+    niceness = (int)((10 * p->stime) / total_time);
+  }
+
+  int dp = sp - niceness + 5;
+  if (dp < 0)
+    dp = 0;
+  if (dp > 100)
+    dp = 100;
+
+  return dp;
+}
+#endif
+
+#ifdef SCHED_SRTF
+// Compute remaining CPU burst time for SRTF.
+// Caller must hold p->lock.
+static inline uint
+remaining_burst(struct proc *p)
+{
+  if (p->estimated_runtime > p->cur_burst)
+    return p->estimated_runtime - p->cur_burst;
+  return 0;
+}
+#endif
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
+//  - choose a process to run according to the configured scheduling policy
+//    (FCFS, SJF, SRTF, or PBS).
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
@@ -474,17 +524,66 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    struct proc *earliest = 0;
+    // Read ticks before acquiring any p->lock to respect lock ordering (tickslock -> p->lock).
+    uint xticks;
+    acquire(&tickslock);
+    xticks = ticks;
+    release(&tickslock);
+
+    struct proc *best = 0;
+#if defined(SCHED_SJF) || defined(SCHED_SRTF) || defined(SCHED_PBS)
+    uint best_metric = 0;
+#endif
+#ifdef SCHED_PBS
+    uint best_num_run = 0;
+#endif
     uint best_ctime = 0;
     int best_pid = 0;
 
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        if (earliest == 0 ||
-            p->ctime < best_ctime ||
-            (p->ctime == best_ctime && p->pid < best_pid)) {
-          earliest = p;
+#if defined(SCHED_SJF)
+        uint metric = p->estimated_runtime;
+#elif defined(SCHED_SRTF)
+        uint metric = remaining_burst(p);
+#elif defined(SCHED_PBS)
+        int dp = p->dynamic_priority;
+        if (dp < 0)
+          dp = 0;
+        if (dp > 100)
+          dp = 100;
+        uint metric = (uint)dp;
+#endif
+
+        int better = 0;
+        if (best == 0) {
+          better = 1;
+        } else {
+#if defined(SCHED_FCFS)
+          better = (p->ctime < best_ctime) ||
+                   (p->ctime == best_ctime && p->pid < best_pid);
+#elif defined(SCHED_SJF) || defined(SCHED_SRTF)
+          // Shortest (remaining) burst first; tie-break with FCFS (ctime, then pid).
+          better = (metric < best_metric) ||
+                   (metric == best_metric && p->ctime < best_ctime) ||
+                   (metric == best_metric && p->ctime == best_ctime && p->pid < best_pid);
+#elif defined(SCHED_PBS)
+          better = (metric < best_metric) ||
+                   (metric == best_metric && p->num_run < best_num_run) ||
+                   (metric == best_metric && p->num_run == best_num_run && p->ctime < best_ctime) ||
+                   (metric == best_metric && p->num_run == best_num_run && p->ctime == best_ctime && p->pid < best_pid);
+#endif
+        }
+
+        if (better) {
+          best = p;
+#if defined(SCHED_SJF) || defined(SCHED_SRTF) || defined(SCHED_PBS)
+          best_metric = metric;
+#endif
+#ifdef SCHED_PBS
+          best_num_run = p->num_run;
+#endif
           best_ctime = p->ctime;
           best_pid = p->pid;
         }
@@ -492,15 +591,20 @@ scheduler(void)
       release(&p->lock);
     }
 
-    if (earliest != 0) {
-      acquire(&earliest->lock);
-      if (earliest->state == RUNNABLE) {
+    if (best != 0) {
+      acquire(&best->lock);
+      if (best->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
-        earliest->state = RUNNING;
-        c->proc = earliest;
-        swtch(&c->context, &earliest->context);
+        best->state = RUNNING;
+        best->num_run++;
+        best->last_run_tick = xticks;
+#ifdef SCHED_PBS
+        best->dynamic_priority = calc_dynamic_priority(best);
+#endif
+        c->proc = best;
+        swtch(&c->context, &best->context);
 
         // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
@@ -509,7 +613,7 @@ scheduler(void)
         // It should have changed its p->state before coming back.
         c->proc = 0;
       }
-      release(&earliest->lock);
+      release(&best->lock);
     } else {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -613,6 +717,13 @@ sleep(void)
 
   acquire(&p->lock);
   if (p->chan != 0) {
+    // Current CPU burst ends on blocking; update estimated burst time via exponential averaging (alpha = 0.5).
+    if (p->cur_burst > 0) {
+      p->estimated_runtime = (p->cur_burst + p->estimated_runtime) / 2;
+      if (p->estimated_runtime == 0)
+        p->estimated_runtime = 1;
+      p->cur_burst = 0;
+    }
     p->state = SLEEPING;
     sched();
   }
@@ -760,12 +871,25 @@ update_time(void)
     switch (p->state) {
       case RUNNING:
         p->rtime++;
+        p->cur_burst++;
+#ifdef SCHED_PBS
+        p->dynamic_priority = calc_dynamic_priority(p);
+#endif
         break;
       case RUNNABLE:
         p->wtime++;
+#ifdef SCHED_PBS
+        // Aging: gradually boost priority of waiting runnable processes to prevent starvation.
+        if (p->wtime % 10 == 0 && p->dynamic_priority > 0) {
+          p->dynamic_priority--;
+        }
+#endif
         break;
       case SLEEPING:
         p->stime++;
+#ifdef SCHED_PBS
+        p->dynamic_priority = calc_dynamic_priority(p);
+#endif
         break;
       default:
         break;
